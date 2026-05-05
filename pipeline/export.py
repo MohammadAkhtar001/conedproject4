@@ -16,14 +16,57 @@ CSV is the long-format equivalent of "Detailed".
 """
 
 from __future__ import annotations
+import re
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import pandas as pd
 
 from .models import DataPoint, METRICS
+
+
+# ── Excel-safe sanitization ─────────────────────────────────────────────────
+# openpyxl rejects control characters (anything < 0x20 except \t, \n, \r) in
+# string cells.  These can sneak into our Attempts log via response_preview
+# when a fetched URL returned a PDF, gzipped HTML, or other binary blob.
+# We strip them here at write-time so a single bad byte can't fail the whole
+# export.  See: https://openpyxl.readthedocs.io/en/stable/_modules/openpyxl/cell/cell.html
+_ILLEGAL_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f]"   # XML 1.0 forbids these
+)
+
+
+def _sanitize_for_excel(value: Any) -> Any:
+    """Strip control characters from string values so openpyxl can write them.
+    Truncates very long strings (>32,767 chars — Excel's per-cell limit).
+    Non-string values pass through unchanged."""
+    if isinstance(value, str):
+        cleaned = _ILLEGAL_CHARS_RE.sub("", value)
+        # Excel cell limit is 32,767 chars; longer values are silently
+        # truncated by openpyxl but with a warning we'd rather avoid.
+        if len(cleaned) > 32700:
+            cleaned = cleaned[:32700] + "…[truncated]"
+        return cleaned
+    return value
+
+
+def _sanitize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply _sanitize_for_excel to every potentially-string column.
+    Pandas may infer string-only columns as 'string' or 'str' dtype rather
+    than 'object', so we check by trying to apply the function rather than
+    by dtype — non-string values pass through unchanged anyway."""
+    if df.empty:
+        return df
+    out = df.copy()
+    for col in out.columns:
+        # Skip purely numeric columns for speed; everything else gets the map.
+        if pd.api.types.is_numeric_dtype(out[col]) or pd.api.types.is_bool_dtype(out[col]):
+            continue
+        out[col] = out[col].map(_sanitize_for_excel)
+    return out
+
 
 
 # ── CSV ─────────────────────────────────────────────────────────────────────
@@ -110,7 +153,12 @@ def to_excel(
         if summary_text:
             summary_rows += [[""], ["── Notes ──"], [summary_text]]
 
-        pd.DataFrame(summary_rows).to_excel(
+        # Sanitize each cell in the AOA — AI-generated insights and audits
+        # can contain embedded control characters that crash openpyxl.
+        sanitized_summary = [
+            [_sanitize_for_excel(c) for c in row] for row in summary_rows
+        ]
+        pd.DataFrame(sanitized_summary).to_excel(
             writer, sheet_name="Summary", index=False, header=False
         )
 
@@ -124,11 +172,13 @@ def to_excel(
                 dp = next((d for d in datapoints if d.company == c and d.metric == m), None)
                 row[col] = dp.value if dp and dp.ok else None
             wide_rows.append(row)
-        pd.DataFrame(wide_rows).to_excel(writer, sheet_name="Benchmark", index=False)
+        _sanitize_dataframe(pd.DataFrame(wide_rows)).to_excel(
+            writer, sheet_name="Benchmark", index=False)
 
         # ── Detailed (long) ────────────────────────────────────────────────
         detailed = pd.DataFrame([dp.to_flat_row() for dp in datapoints])
-        detailed.to_excel(writer, sheet_name="Detailed", index=False)
+        _sanitize_dataframe(detailed).to_excel(
+            writer, sheet_name="Detailed", index=False)
 
         # ── Failures ───────────────────────────────────────────────────────
         if fail_dps:
@@ -141,9 +191,13 @@ def to_excel(
                 "attempt_count": len(dp.attempts),
                 "notes": dp.notes,
             } for dp in fail_dps])
-            fail_df.to_excel(writer, sheet_name="Failures", index=False)
+            _sanitize_dataframe(fail_df).to_excel(
+                writer, sheet_name="Failures", index=False)
 
         # ── Attempts log ───────────────────────────────────────────────────
+        # The response_preview column is the most likely to contain illegal
+        # control chars (binary PDFs, gzipped pages).  _sanitize_dataframe
+        # strips them so the Excel writer doesn't crash.
         attempt_rows = []
         for dp in datapoints:
             for a in dp.attempts:
@@ -163,7 +217,8 @@ def to_excel(
                     "timestamp": a.timestamp,
                 })
         if attempt_rows:
-            pd.DataFrame(attempt_rows).to_excel(writer, sheet_name="Attempts", index=False)
+            _sanitize_dataframe(pd.DataFrame(attempt_rows)).to_excel(
+                writer, sheet_name="Attempts", index=False)
 
         # ── Charts data (per metric, sorted) ───────────────────────────────
         chart_rows = []
@@ -179,7 +234,7 @@ def to_excel(
             for i, dp in enumerate(metric_dps, 1):
                 chart_rows.append({"chart": dp.company, "value": dp.value, "rank": i})
             chart_rows.append({})
-        pd.DataFrame(chart_rows).to_excel(
+        _sanitize_dataframe(pd.DataFrame(chart_rows)).to_excel(
             writer, sheet_name="Charts data", index=False, header=False
         )
 
