@@ -92,10 +92,19 @@ class FetchError(Exception):
         self.attempt = attempt
 
 
+import re as _re
+
+# Strip XML 1.0 control characters that crash downstream consumers
+# (openpyxl rejects these; CSVs containing them are awkward).  We do this
+# at preview-build time so the cleaned text is what gets logged.
+_CTRL_RE = _re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def _truncate(text: str, n: int = 500) -> str:
     if text is None:
         return ""
-    return text if len(text) <= n else text[:n] + "…[truncated]"
+    cleaned = _CTRL_RE.sub("", text)
+    return cleaned if len(cleaned) <= n else cleaned[:n] + "…[truncated]"
 
 
 # Retry on transient errors only — 5xx, connection errors, timeouts.
